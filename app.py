@@ -177,7 +177,9 @@ class DownloaderApp:
                         expanded.append((iid, item["url"], info.get("title") or item["title"]))
                 except Exception as exc:
                     self.events.put(("state", iid, "Błąd analizy", "—", "—"))
-                    self.events.put(("log", f"Nie udało się odczytać {item['url']}: {exc}"))
+                    detail = f"Nie udało się przeanalizować adresu:\n{item['url']}\n\n{type(exc).__name__}: {exc}"
+                    self.events.put(("log", detail.replace("\n", " | ")))
+                    self.events.put(("analysis_error", detail))
             if not expanded: return
             self.events.put(("log", f"Do pobrania: {len(expanded)} materiałów. Równoległość: {max_workers}."))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -233,6 +235,24 @@ class DownloaderApp:
         elif sys.platform == "darwin": subprocess.Popen(["open", str(folder)])
         else: subprocess.Popen(["xdg-open", str(folder)])
 
+    def _show_analysis_error(self, detail):
+        # Show the real extractor error in a visible window; the log remains available too.
+        win = tk.Toplevel(self.root)
+        win.title("FLIMBO TVP Downloader — szczegóły błędu")
+        win.geometry("760x360")
+        win.transient(self.root)
+        frame = ttk.Frame(win, padding=12); frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Nie udało się przeanalizować linku. Szczegóły błędu:",
+                  font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
+        body = tk.Text(frame, wrap="word", font=("Consolas", 9), height=12)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=body.yview)
+        body.configure(yscrollcommand=scroll.set)
+        body.pack(side="left", fill="both", expand=True); scroll.pack(side="right", fill="y")
+        body.insert("1.0", detail); body.configure(state="disabled")
+        ttk.Button(frame, text="Zamknij", command=win.destroy).pack(anchor="e", pady=(8, 0))
+        win.lift()
+        win.focus_force()
+
     def _log(self, message):
         self.log.configure(state="normal"); self.log.insert("end", message + "\n")
         self.log.see("end"); self.log.configure(state="disabled")
@@ -242,6 +262,8 @@ class DownloaderApp:
             while True:
                 event = self.events.get_nowait()
                 if event[0] == "log": self._log(event[1])
+                elif event[0] == "analysis_error":
+                    self._show_analysis_error(event[1])
                 elif event[0] == "state":
                     _, iid, state, progress, size = event
                     if self.table.exists(iid):
