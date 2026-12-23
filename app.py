@@ -17,8 +17,8 @@ from tkinter import ttk, filedialog, messagebox
 import yt_dlp
 import imageio_ffmpeg
 
-APP_NAME = "FLIMBO TVP Downloader"
-DEFAULT_OUTPUT = str(Path.home() / "Videos" / "FLIMBO TVP")
+APP_NAME = "FLIMBO UNIVERSAL DOWNLOADER"
+DEFAULT_OUTPUT = str(Path.home() / "Videos" / "FLIMBO")
 
 def safe_name(value):
     value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(value or "Materiał"))
@@ -29,7 +29,7 @@ class QueueLogger:
         self.events, self.item_id = events, item_id
     def debug(self, msg):
         if msg and "Destination:" in msg:
-            self.events.put(("log", f"[{self.item_id}] {msg}"))
+            # Avoid writing full destination paths and URLs into the activity log.
     def warning(self, msg):
         self.events.put(("log", f"[{self.item_id}] UWAGA: {msg}"))
     def error(self, msg):
@@ -39,8 +39,9 @@ class DownloaderApp:
     def __init__(self, root):
         self.root = root
         root.title(APP_NAME)
-        root.geometry("1000x700")
-        root.minsize(820, 570)
+        root.geometry("1120x780")
+        root.minsize(900, 650)
+        root.configure(bg="#101820")
         self.events = queue.Queue()
         self.stop_event = threading.Event()
         self.running = False
@@ -49,7 +50,7 @@ class DownloaderApp:
         self.output_dir = tk.StringVar(value=DEFAULT_OUTPUT)
         self.workers = tk.IntVar(value=5)
         self.quality = tk.StringVar(value="Najlepsza dostępna")
-        self.status_text = tk.StringVar(value="Gotowy. Wklej linki do TVP VOD.")
+        self.status_text = tk.StringVar(value="Gotowy. Wklej linki do obsługiwanych serwisów wideo.")
         self._build_ui()
         root.after(150, self._poll_events)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -58,17 +59,31 @@ class DownloaderApp:
         style = ttk.Style()
         try: style.theme_use("clam")
         except tk.TclError: pass
-        style.configure("Treeview", rowheight=27, font=("Segoe UI", 9))
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
-        style.configure("Title.TLabel", font=("Segoe UI", 17, "bold"))
-        style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"))
-        outer = ttk.Frame(self.root, padding=14)
+        style.configure(".", background="#101820", foreground="#E8F1F5", font=("Segoe UI", 9))
+        style.configure("TFrame", background="#101820")
+        style.configure("TLabelframe", background="#17232D", foreground="#39D6C5", bordercolor="#304653")
+        style.configure("TLabelframe.Label", background="#17232D", foreground="#39D6C5", font=("Segoe UI", 9, "bold"))
+        style.configure("TLabel", background="#101820", foreground="#DCE7EC")
+        style.configure("Title.TLabel", background="#101820", foreground="#48E0CF", font=("Segoe UI", 22, "bold"))
+        style.configure("Sub.TLabel", background="#101820", foreground="#9DB2BC", font=("Segoe UI", 9))
+        style.configure("TButton", background="#263946", foreground="#F2F7F9", bordercolor="#3B5664", padding=(10, 7))
+        style.map("TButton", background=[("active", "#355364"), ("disabled", "#202B32")], foreground=[("disabled", "#71818A")])
+        style.configure("Accent.TButton", background="#087F79", foreground="#FFFFFF", font=("Segoe UI", 10, "bold"), padding=(14, 9))
+        style.map("Accent.TButton", background=[("active", "#0AA69A")])
+        style.configure("TEntry", fieldbackground="#0D151C", foreground="#E8F1F5", insertcolor="#E8F1F5")
+        style.configure("TCombobox", fieldbackground="#0D151C", background="#263946", foreground="#E8F1F5", arrowcolor="#48E0CF")
+        style.map("TCombobox", fieldbackground=[("readonly", "#0D151C")], foreground=[("readonly", "#E8F1F5")])
+        style.configure("Treeview", rowheight=30, font=("Segoe UI", 9), background="#15212A", fieldbackground="#15212A", foreground="#E8F1F5")
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#263946", foreground="#48E0CF")
+        style.map("Treeview", background=[("selected", "#075E5B")], foreground=[("selected", "#FFFFFF")])
+        style.configure("Horizontal.TProgressbar", troughcolor="#263946", background="#39D6C5")
+        outer = ttk.Frame(self.root, padding=18)
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="FLIMBO TVP DOWNLOADER", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(outer, text="Kolejka TVP VOD • wiele odcinków jednocześnie").pack(anchor="w", pady=(2, 12))
-        top = ttk.LabelFrame(outer, text="Linki TVP VOD — jeden adres w każdym wierszu", padding=9)
+        ttk.Label(outer, text="FLIMBO UNIVERSAL DOWNLOADER", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(outer, text="JEDNA KOLEJKA • WIELE SERWISÓW • PEŁNA KONTROLA POBIERANIA", style="Sub.TLabel").pack(anchor="w", pady=(3, 14))
+        top = ttk.LabelFrame(outer, text="Wklej linki do materiałów — jeden adres w każdym wierszu", padding=10)
         top.pack(fill="x")
-        self.links = tk.Text(top, height=5, wrap="word", font=("Segoe UI", 9))
+        self.links = tk.Text(top, height=5, wrap="word", font=("Segoe UI", 9), bg="#0D151C", fg="#E8F1F5", insertbackground="#48E0CF", relief="flat", padx=8, pady=7)
         self.links.pack(fill="x", expand=True)
         row = ttk.Frame(top); row.pack(fill="x", pady=(7, 0))
         ttk.Button(row, text="Dodaj do kolejki", command=self.add_links).pack(side="left")
@@ -108,7 +123,7 @@ class DownloaderApp:
         ttk.Label(outer, textvariable=self.status_text).pack(anchor="w")
         log_frame = ttk.LabelFrame(outer, text="Komunikaty", padding=6)
         log_frame.pack(fill="x", pady=(8, 0))
-        self.log = tk.Text(log_frame, height=5, state="disabled", wrap="word", font=("Consolas", 8))
+        self.log = tk.Text(log_frame, height=5, state="disabled", wrap="word", font=("Consolas", 8), bg="#0D151C", fg="#A9C0CA", insertbackground="#48E0CF", relief="flat", padx=7, pady=6)
         self.log.pack(fill="x")
 
     def choose_folder(self):
@@ -121,16 +136,19 @@ class DownloaderApp:
         added = 0
         for url in urls:
             parsed = urlparse(url)
-            if parsed.scheme not in ("https", "http") or parsed.hostname not in ("vod.tvp.pl", "www.vod.tvp.pl"):
-                self._log(f"Pominięto nieprawidłowy adres TVP VOD: {url}")
+            if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username or parsed.password:
+                self._log("Pominięto nieprawidłowy adres. Wymagany jest publiczny link http/https.")
+                continue
+            if "." not in parsed.hostname or parsed.hostname in ("localhost", "127.0.0.1"):
+                self._log("Pominięto adres, który nie wygląda na publiczną stronę internetową.")
                 continue
             self.item_counter += 1
             iid = str(self.item_counter)
-            title = url.rstrip("/").split("/")[-1]
+            title = (parsed.hostname or "Materiał") + " — " + (url.rstrip("/").split("/")[-1] or "strona główna")
             self.items[iid] = {"url": url, "title": title, "status": "Oczekuje"}
             self.table.insert("", "end", iid=iid, values=(title, "Oczekuje", "—", "—"))
             added += 1
-        self.status_text.set(f"Dodano {added} adresów do kolejki.")
+        self.status_text.set(f"Dodano {added} linków do kolejki. Serwis zostanie rozpoznany podczas analizy.")
 
     def choose_series(self):
         selected = self.table.selection()
@@ -284,7 +302,8 @@ class DownloaderApp:
 
     def _extract_info(self, url):
         opts = {"quiet": True, "no_warnings": False, "skip_download": True,
-                "ignoreerrors": False, "noplaylist": False, "logger": QueueLogger(self.events, "TVP")}
+                "ignoreerrors": False, "noplaylist": False, "logger": QueueLogger(self.events, "FLIMBO"),
+                "socket_timeout": 30}
         with yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(url, download=False)
 
@@ -313,7 +332,9 @@ class DownloaderApp:
                         expanded.append((iid, item["url"], info.get("title") or item["title"]))
                 except Exception as exc:
                     self.events.put(("state", iid, "Błąd analizy", "—", "—"))
-                    detail = f"Nie udało się przeanalizować adresu:\n{item['url']}\n\n{type(exc).__name__}: {exc}"
+                    safe_url = urlparse(item["url"])
+                    safe_address = f"{safe_url.scheme}://{safe_url.netloc}{safe_url.path}"
+                    detail = f"Nie udało się przeanalizować adresu:\n{safe_address}\n\n{type(exc).__name__}: {exc}"
                     self.events.put(("log", detail.replace("\n", " | ")))
                     self.events.put(("analysis_error", detail))
             if not expanded: return
