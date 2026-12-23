@@ -5,6 +5,9 @@ import queue
 import shutil
 import threading
 import subprocess
+import json
+import urllib.request
+import urllib.parse
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
@@ -86,6 +89,7 @@ class DownloaderApp:
         self.start_btn.pack(side="left")
         self.stop_btn = ttk.Button(actions, text="■  ZATRZYMAJ KOLEJKĘ", command=self.stop_downloads, state="disabled")
         self.stop_btn.pack(side="left", padx=7)
+        ttk.Button(actions, text="Wybierz sezon / odcinki", command=self.choose_series).pack(side="left", padx=7)
         ttk.Button(actions, text="Usuń zaznaczone", command=self.remove_selected).pack(side="left")
         ttk.Button(actions, text="Otwórz folder", command=self.open_folder).pack(side="right")
         table_frame = ttk.Frame(outer); table_frame.pack(fill="both", expand=True)
@@ -127,6 +131,138 @@ class DownloaderApp:
             self.table.insert("", "end", iid=iid, values=(title, "Oczekuje", "—", "—"))
             added += 1
         self.status_text.set(f"Dodano {added} adresów do kolejki.")
+
+    def choose_series(self):
+        selected = self.table.selection()
+        if not selected:
+            messagebox.showinfo("Wybór sezonu", "Zaznacz najpierw link serialu w kolejce.")
+            return
+        iid = selected[0]
+        item = self.items.get(iid)
+        if not item:
+            messagebox.showinfo("Wybór sezonu", "Zaznacz główny link serialu, a nie odcinek.")
+            return
+        match = re.search(r"-odcinki,(\\d+)", item["url"])
+        if not match:
+            messagebox.showinfo("Wybór sezonu", "Ten adres nie wygląda na stronę serialu TVP VOD. Wklej link całego serialu, np. adres kończący się na -odcinki,392631.")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("FLIMBO TVP Downloader — wybór sezonu")
+        win.geometry("620x480")
+        win.transient(self.root)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=14); frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Pobieranie listy sezonów i odcinków…", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="To może chwilę potrwać. Program pobiera spis bez rozpoczynania pobierania filmów.").pack(anchor="w", pady=(5, 10))
+        self.series_picker_window = win
+        self.series_picker_frame = frame
+        self.series_picker_data = None
+        self.series_picker_iid = iid
+        threading.Thread(target=self._fetch_series_data, args=(iid, item["url"], match.group(1)), daemon=True).start()
+
+    def _tvp_api_get(self, endpoint):
+        url = "https://vod.tvp.pl/api/products/" + endpoint.lstrip("/")
+        request = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FLIMBO-TVp-Downloader",
+            "Accept": "application/json",
+        })
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def _fetch_series_data(self, iid, series_url, series_id):
+        try:
+            metadata = self._tvp_api_get(f"vods/serials/{series_id}?lang=pl&platform=BROWSER")
+            seasons = self._tvp_api_get(f"vods/serials/{series_id}/seasons?lang=pl&platform=BROWSER")
+            if isinstance(seasons, dict):
+                seasons = seasons.get("items") or seasons.get("seasons") or seasons.get("data") or []
+            if not isinstance(seasons, list) or not seasons:
+                raise RuntimeError("TVP nie zwróciło listy sezonów dla tego serialu.")
+            result = []
+            for index, season in enumerate(seasons, 1):
+                season_id = season.get("id")
+                if not season_id:
+                    continue
+                episodes = self._tvp_api_get(
+                    f"vods/serials/{series_id}/seasons/{season_id}/episodes?lang=pl&platform=BROWSER")
+                if isinstance(episodes, dict):
+                    episodes = episodes.get("items") or episodes.get("episodes") or episodes.get("data") or []
+                clean = []
+                for episode in episodes if isinstance(episodes, list) else []:
+                    if not isinstance(episode, dict):
+                        continue
+                    url = episode.get("webUrl") or episode.get("url")
+                    title = episode.get("title") or episode.get("subtitle") or f"Odcinek {episode.get('number') or ''}".strip()
+                    if url and str(url).startswith(("https://vod.tvp.pl/", "http://vod.tvp.pl/")):
+                        clean.append({"url": url, "title": title})
+                result.append({
+                    "title": season.get("title") or f"Sezon {index}",
+                    "episodes": clean,
+                })
+            if not any(s["episodes"] for s in result):
+                raise RuntimeError("TVP zwróciło sezony, ale nie udostępniło adresów odcinków.")
+            self.events.put(("series_loaded", iid, metadata.get("title") or self.items[iid]["title"], result))
+        except Exception as exc:
+            self.events.put(("series_error", f"Nie udało się pobrać listy sezonów.\\n{type(exc).__name__}: {exc}"))
+
+    def _show_series_picker(self, series_title, seasons):
+        win = getattr(self, "series_picker_window", None)
+        if not win or not win.winfo_exists():
+            return
+        for child in self.series_picker_frame.winfo_children():
+            child.destroy()
+        frame = self.series_picker_frame
+        ttk.Label(frame, text=series_title, font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 8))
+        ttk.Label(frame, text="Wybierz sezon:").pack(anchor="w")
+        names = [s["title"] for s in seasons]
+        season_var = tk.StringVar(value=names[0])
+        combo = ttk.Combobox(frame, textvariable=season_var, values=names, state="readonly")
+        combo.pack(fill="x", pady=(3, 8))
+        ttk.Label(frame, text="Odcinki (możesz zaznaczyć kilka przytrzymując Ctrl lub Shift):").pack(anchor="w")
+        list_frame = ttk.Frame(frame); list_frame.pack(fill="both", expand=True, pady=(4, 8))
+        episode_list = tk.Listbox(list_frame, selectmode="extended", font=("Segoe UI", 9), height=14)
+        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=episode_list.yview)
+        episode_list.configure(yscrollcommand=scroll.set)
+        episode_list.pack(side="left", fill="both", expand=True); scroll.pack(side="right", fill="y")
+        self.series_picker_data = seasons
+        self.series_picker_list = episode_list
+        self.series_picker_combo = combo
+        def refresh(*_):
+            episode_list.delete(0, "end")
+            season = next((s for s in seasons if s["title"] == season_var.get()), seasons[0])
+            for ep in season["episodes"]:
+                episode_list.insert("end", ep["title"])
+            if episode_list.size():
+                episode_list.selection_set(0, "end")
+        combo.bind("<<ComboboxSelected>>", refresh)
+        refresh()
+        buttons = ttk.Frame(frame); buttons.pack(fill="x")
+        ttk.Button(buttons, text="Zaznacz wszystkie", command=lambda: episode_list.selection_set(0, "end")).pack(side="left")
+        ttk.Button(buttons, text="Dodaj wybrane", command=lambda: self._queue_series_episodes(False)).pack(side="right")
+        ttk.Button(buttons, text="Dodaj cały sezon", command=lambda: self._queue_series_episodes(True)).pack(side="right", padx=7)
+
+    def _queue_series_episodes(self, all_episodes):
+        if not self.series_picker_data:
+            return
+        season = next((s for s in self.series_picker_data if s["title"] == self.series_picker_combo.get()), self.series_picker_data[0])
+        indexes = range(len(season["episodes"])) if all_episodes else self.series_picker_list.curselection()
+        chosen = [season["episodes"][i] for i in indexes]
+        if not chosen:
+            messagebox.showinfo("Wybór odcinków", "Zaznacz przynajmniej jeden odcinek.")
+            return
+        existing = {x["url"] for x in self.items.values()}
+        added = 0
+        for episode in chosen:
+            if episode["url"] in existing:
+                continue
+            self.item_counter += 1
+            iid = str(self.item_counter)
+            self.items[iid] = {"url": episode["url"], "title": episode["title"], "status": "Oczekuje"}
+            self.table.insert("", "end", iid=iid, values=(episode["title"], "Oczekuje", "—", "—"))
+            existing.add(episode["url"])
+            added += 1
+        self.status_text.set(f"Dodano {added} odcinków do kolejki.")
+        if getattr(self, "series_picker_window", None):
+            self.series_picker_window.destroy()
 
     def start_downloads(self):
         if self.running: return
@@ -264,6 +400,13 @@ class DownloaderApp:
                 if event[0] == "log": self._log(event[1])
                 elif event[0] == "analysis_error":
                     self._show_analysis_error(event[1])
+                elif event[0] == "series_loaded":
+                    _, iid, title, seasons = event
+                    self._show_series_picker(title, seasons)
+                elif event[0] == "series_error":
+                    win = getattr(self, "series_picker_window", None)
+                    if win and win.winfo_exists(): win.destroy()
+                    messagebox.showerror("Wybór sezonu", event[1])
                 elif event[0] == "state":
                     _, iid, state, progress, size = event
                     if self.table.exists(iid):
