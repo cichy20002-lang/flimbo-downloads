@@ -1,0 +1,272 @@
+import os
+import re
+import sys
+import queue
+import shutil
+import threading
+import subprocess
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+import yt_dlp
+import imageio_ffmpeg
+
+APP_NAME = "FLIMBO TVP Downloader"
+DEFAULT_OUTPUT = str(Path.home() / "Videos" / "FLIMBO TVP")
+
+def safe_name(value):
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(value or "Materiał"))
+    return value.strip(" .")[:160] or "Materiał"
+
+class QueueLogger:
+    def __init__(self, events, item_id):
+        self.events, self.item_id = events, item_id
+    def debug(self, msg):
+        if msg and "Destination:" in msg:
+            self.events.put(("log", f"[{self.item_id}] {msg}"))
+    def warning(self, msg):
+        self.events.put(("log", f"[{self.item_id}] UWAGA: {msg}"))
+    def error(self, msg):
+        self.events.put(("log", f"[{self.item_id}] BŁĄD: {msg}"))
+
+class DownloaderApp:
+    def __init__(self, root):
+        self.root = root
+        root.title(APP_NAME)
+        root.geometry("1000x700")
+        root.minsize(820, 570)
+        self.events = queue.Queue()
+        self.stop_event = threading.Event()
+        self.running = False
+        self.items = {}
+        self.item_counter = 0
+        self.output_dir = tk.StringVar(value=DEFAULT_OUTPUT)
+        self.workers = tk.IntVar(value=5)
+        self.quality = tk.StringVar(value="Najlepsza dostępna")
+        self.status_text = tk.StringVar(value="Gotowy. Wklej linki do TVP VOD.")
+        self._build_ui()
+        root.after(150, self._poll_events)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_ui(self):
+        style = ttk.Style()
+        try: style.theme_use("clam")
+        except tk.TclError: pass
+        style.configure("Treeview", rowheight=27, font=("Segoe UI", 9))
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
+        style.configure("Title.TLabel", font=("Segoe UI", 17, "bold"))
+        style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"))
+        outer = ttk.Frame(self.root, padding=14)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="FLIMBO TVP DOWNLOADER", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(outer, text="Kolejka TVP VOD • wiele odcinków jednocześnie").pack(anchor="w", pady=(2, 12))
+        top = ttk.LabelFrame(outer, text="Linki TVP VOD — jeden adres w każdym wierszu", padding=9)
+        top.pack(fill="x")
+        self.links = tk.Text(top, height=5, wrap="word", font=("Segoe UI", 9))
+        self.links.pack(fill="x", expand=True)
+        row = ttk.Frame(top); row.pack(fill="x", pady=(7, 0))
+        ttk.Button(row, text="Dodaj do kolejki", command=self.add_links).pack(side="left")
+        ttk.Button(row, text="Wyczyść pole", command=lambda: self.links.delete("1.0", "end")).pack(side="left", padx=6)
+        settings = ttk.LabelFrame(outer, text="Ustawienia", padding=9)
+        settings.pack(fill="x", pady=10)
+        ttk.Label(settings, text="Folder zapisu:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(settings, textvariable=self.output_dir).grid(row=0, column=1, sticky="ew", padx=7)
+        ttk.Button(settings, text="Przeglądaj…", command=self.choose_folder).grid(row=0, column=2)
+        ttk.Label(settings, text="Jednoczesne pobrania:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Spinbox(settings, from_=1, to=15, width=5, textvariable=self.workers).grid(row=1, column=1, sticky="w", padx=7, pady=(8, 0))
+        ttk.Label(settings, text="Jakość:").grid(row=1, column=2, sticky="e", pady=(8, 0), padx=(8, 4))
+        ttk.Combobox(settings, textvariable=self.quality, state="readonly", width=22,
+                     values=("Najlepsza dostępna", "Do 1080p", "Do 720p", "Do 480p")).grid(row=1, column=3, sticky="w", pady=(8, 0))
+        settings.columnconfigure(1, weight=1)
+        actions = ttk.Frame(outer); actions.pack(fill="x", pady=(0, 8))
+        self.start_btn = ttk.Button(actions, text="▶  START POBIERANIA", style="Accent.TButton", command=self.start_downloads)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(actions, text="■  ZATRZYMAJ KOLEJKĘ", command=self.stop_downloads, state="disabled")
+        self.stop_btn.pack(side="left", padx=7)
+        ttk.Button(actions, text="Usuń zaznaczone", command=self.remove_selected).pack(side="left")
+        ttk.Button(actions, text="Otwórz folder", command=self.open_folder).pack(side="right")
+        table_frame = ttk.Frame(outer); table_frame.pack(fill="both", expand=True)
+        cols = ("title", "state", "progress", "size")
+        self.table = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="extended")
+        for col, label in zip(cols, ("Materiał", "Status", "Postęp", "Pobrano")): self.table.heading(col, text=label)
+        self.table.column("title", width=520, anchor="w")
+        self.table.column("state", width=145, anchor="center")
+        self.table.column("progress", width=100, anchor="center")
+        self.table.column("size", width=100, anchor="e")
+        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
+        self.table.configure(yscrollcommand=scroll.set)
+        self.table.pack(side="left", fill="both", expand=True); scroll.pack(side="right", fill="y")
+        self.progress = ttk.Progressbar(outer, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(9, 3))
+        ttk.Label(outer, textvariable=self.status_text).pack(anchor="w")
+        log_frame = ttk.LabelFrame(outer, text="Komunikaty", padding=6)
+        log_frame.pack(fill="x", pady=(8, 0))
+        self.log = tk.Text(log_frame, height=5, state="disabled", wrap="word", font=("Consolas", 8))
+        self.log.pack(fill="x")
+
+    def choose_folder(self):
+        folder = filedialog.askdirectory(initialdir=self.output_dir.get() or str(Path.home()))
+        if folder: self.output_dir.set(folder)
+
+    def add_links(self):
+        raw = self.links.get("1.0", "end").strip()
+        urls = list(dict.fromkeys(x.strip() for x in raw.splitlines() if x.strip()))
+        added = 0
+        for url in urls:
+            parsed = urlparse(url)
+            if parsed.scheme not in ("https", "http") or parsed.hostname not in ("vod.tvp.pl", "www.vod.tvp.pl"):
+                self._log(f"Pominięto nieprawidłowy adres TVP VOD: {url}")
+                continue
+            self.item_counter += 1
+            iid = str(self.item_counter)
+            title = url.rstrip("/").split("/")[-1]
+            self.items[iid] = {"url": url, "title": title, "status": "Oczekuje"}
+            self.table.insert("", "end", iid=iid, values=(title, "Oczekuje", "—", "—"))
+            added += 1
+        self.status_text.set(f"Dodano {added} adresów do kolejki.")
+
+    def start_downloads(self):
+        if self.running: return
+        pending = [i for i, x in self.items.items() if x["status"] in ("Oczekuje", "Błąd", "Przerwano")]
+        if not pending:
+            messagebox.showinfo("Kolejka", "Najpierw dodaj linki do kolejki."); return
+        try: workers = max(1, min(15, int(self.workers.get())))
+        except Exception:
+            messagebox.showerror("Ustawienia", "Liczba pobrań musi wynosić od 1 do 15."); return
+        out = self.output_dir.get().strip()
+        if not out:
+            messagebox.showerror("Folder", "Wybierz folder zapisu."); return
+        Path(out).mkdir(parents=True, exist_ok=True)
+        self.stop_event.clear()
+        self.running = True
+        self.start_btn.configure(state="disabled"); self.stop_btn.configure(state="normal")
+        self.progress.start(12)
+        threading.Thread(target=self._run_batch, args=(pending, out, workers, self.quality.get()), daemon=True).start()
+
+    def _extract_info(self, url):
+        opts = {"quiet": True, "no_warnings": False, "skip_download": True,
+                "ignoreerrors": False, "noplaylist": False, "logger": QueueLogger(self.events, "TVP")}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    def _run_batch(self, pending, output_dir, max_workers, quality):
+        expanded = []
+        try:
+            for iid in pending:
+                if self.stop_event.is_set(): break
+                item = self.items[iid]
+                self.events.put(("state", iid, "Analizowanie…", "—", "—"))
+                try:
+                    info = self._extract_info(item["url"])
+                    entries = [e for e in (info.get("entries") or []) if e] if info.get("_type") == "playlist" or info.get("entries") is not None else []
+                    if entries:
+                        self.events.put(("log", f"Wykryto listę: {info.get('title') or 'TVP VOD'} — {len(entries)} pozycji."))
+                        for entry in entries:
+                            url = entry.get("webpage_url") or entry.get("original_url") or entry.get("url")
+                            if url and not str(url).startswith(("http://", "https://")):
+                                if str(url).startswith("tvp:"):
+                                    self.events.put(("log", f"Pominięto wpis wewnętrzny bez adresu strony: {entry.get('title') or url}"))
+                                    continue
+                                url = "https://vod.tvp.pl/" + str(url).lstrip("/")
+                            if url:
+                                expanded.append((iid, url, entry.get("title") or entry.get("id") or "Odcinek"))
+                    else:
+                        expanded.append((iid, item["url"], info.get("title") or item["title"]))
+                except Exception as exc:
+                    self.events.put(("state", iid, "Błąd analizy", "—", "—"))
+                    self.events.put(("log", f"Nie udało się odczytać {item['url']}: {exc}"))
+            if not expanded: return
+            self.events.put(("log", f"Do pobrania: {len(expanded)} materiałów. Równoległość: {max_workers}."))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(self._download_one, parent, url, title, output_dir, quality)
+                           for parent, url, title in expanded]
+                for future in as_completed(futures):
+                    try: future.result()
+                    except Exception as exc: self.events.put(("log", f"Błąd zadania: {exc}"))
+        except Exception as exc:
+            self.events.put(("log", f"Błąd kolejki: {exc}"))
+        finally:
+            self.events.put(("finished",))
+
+    def _download_one(self, parent_id, url, title, output_dir, quality):
+        if self.stop_event.is_set(): return
+        row_id = f"{parent_id}-{abs(hash(url)) % 10000000}"
+        self.events.put(("add_child", row_id, safe_name(title)))
+        height = {"Do 1080p": 1080, "Do 720p": 720, "Do 480p": 480}.get(quality)
+        fmt = f"bestvideo[height<={height}]+bestaudio/best[height<={height}]/best" if height else "bestvideo*+bestaudio/best"
+        outtmpl = str(Path(output_dir) / "%(title).180B [%(id)s].%(ext)s")
+        def hook(data):
+            if self.stop_event.is_set(): raise Exception("Przerwano przez użytkownika")
+            if data.get("status") == "downloading":
+                total = data.get("total_bytes") or data.get("total_bytes_estimate")
+                done = data.get("downloaded_bytes", 0)
+                pct = f"{done / total * 100:.1f}%" if total else "Pobieranie…"
+                self.events.put(("state", row_id, "Pobieranie", pct, f"{done / 1048576:.1f} MB"))
+            elif data.get("status") == "finished":
+                self.events.put(("state", row_id, "Łączenie / zapis", "100%", "Kończenie…"))
+        opts = {"format": fmt, "outtmpl": outtmpl, "noplaylist": True, "windowsfilenames": True,
+                "trim_file_name": 180, "progress_hooks": [hook], "logger": QueueLogger(self.events, row_id),
+                "quiet": True, "no_warnings": False, "retries": 5, "fragment_retries": 5,
+                "continuedl": True, "overwrites": False, "merge_output_format": "mp4",
+                "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe()}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl: ydl.download([url])
+            self.events.put(("state", row_id, "Zakończono", "100%", "—"))
+        except Exception as exc:
+            self.events.put(("state", row_id, "Błąd / niedostępny", "—", "—"))
+            self.events.put(("log", f"{title}: {exc}"))
+
+    def stop_downloads(self):
+        self.stop_event.set()
+        self.status_text.set("Wysłano polecenie zatrzymania kolejki.")
+
+    def remove_selected(self):
+        for iid in self.table.selection():
+            self.table.delete(iid); self.items.pop(iid, None)
+
+    def open_folder(self):
+        folder = Path(self.output_dir.get()); folder.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32": os.startfile(str(folder))
+        elif sys.platform == "darwin": subprocess.Popen(["open", str(folder)])
+        else: subprocess.Popen(["xdg-open", str(folder)])
+
+    def _log(self, message):
+        self.log.configure(state="normal"); self.log.insert("end", message + "\n")
+        self.log.see("end"); self.log.configure(state="disabled")
+
+    def _poll_events(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if event[0] == "log": self._log(event[1])
+                elif event[0] == "state":
+                    _, iid, state, progress, size = event
+                    if self.table.exists(iid):
+                        vals = list(self.table.item(iid, "values"))
+                        self.table.item(iid, values=(vals[0], state, progress, size))
+                    else: self.table.insert("", "end", iid=iid, values=(iid, state, progress, size))
+                elif event[0] == "add_child":
+                    _, iid, title = event
+                    if not self.table.exists(iid): self.table.insert("", "end", iid=iid, values=(title, "Oczekuje", "—", "—"))
+                elif event[0] == "finished":
+                    self.running = False
+                    self.start_btn.configure(state="normal"); self.stop_btn.configure(state="disabled")
+                    self.progress.stop()
+                    self.status_text.set("Kolejka zakończona. Sprawdź statusy i komunikaty.")
+        except queue.Empty: pass
+        self.root.after(150, self._poll_events)
+
+    def _on_close(self):
+        if self.running and not messagebox.askyesno("Zamykanie", "Pobieranie jest aktywne. Zamknąć program?"): return
+        self.stop_event.set(); self.root.destroy()
+
+def main():
+    root = tk.Tk()
+    DownloaderApp(root)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
