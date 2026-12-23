@@ -142,7 +142,7 @@ class DownloaderApp:
         if not item:
             messagebox.showinfo("Wybór sezonu", "Zaznacz główny link serialu, a nie odcinek.")
             return
-        match = re.search(r"-odcinki,(\\d+)", item["url"])
+        match = re.search(r"-odcinki,(\d+)", item["url"])
         if not match:
             messagebox.showinfo("Wybór sezonu", "Ten adres nie wygląda na stronę serialu TVP VOD. Wklej link całego serialu, np. adres kończący się na -odcinki,392631.")
             return
@@ -202,7 +202,7 @@ class DownloaderApp:
                 raise RuntimeError("TVP zwróciło sezony, ale nie udostępniło adresów odcinków.")
             self.events.put(("series_loaded", iid, metadata.get("title") or self.items[iid]["title"], result))
         except Exception as exc:
-            self.events.put(("series_error", f"Nie udało się pobrać listy sezonów.\\n{type(exc).__name__}: {exc}"))
+            self.events.put(("series_error", f"Nie udało się pobrać listy sezonów.\n{type(exc).__name__}: {exc}"))
 
     def _show_series_picker(self, series_title, seasons):
         win = getattr(self, "series_picker_window", None)
