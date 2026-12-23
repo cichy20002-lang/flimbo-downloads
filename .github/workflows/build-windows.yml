@@ -22,14 +22,14 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt pillow\n      - name: Create FLIMBO icon\n        run: python create_icon.py
       - name: Build standalone EXE
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed --name FLIMBO_TVP_Downloader --collect-all yt_dlp --collect-all imageio_ffmpeg app.py
+          pyinstaller --noconfirm --clean --onefile --windowed --name FLIMBO_Universal_Downloader --icon=flimbo.ico --add-data "flimbo.ico;." --collect-all yt_dlp --collect-all imageio_ffmpeg app.py
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FLIMBO_TVP_Downloader_Windows
-          path: dist/FLIMBO_TVP_Downloader.exe
+          name: FLIMBO_Universal_Downloader_Windows
+          path: dist/FLIMBO_Universal_Downloader.exe
           if-no-files-found: error
           retention-days: 30
