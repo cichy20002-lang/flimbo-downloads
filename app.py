@@ -28,8 +28,8 @@ class QueueLogger:
     def __init__(self, events, item_id):
         self.events, self.item_id = events, item_id
     def debug(self, msg):
-        if msg and "Destination:" in msg:
-            # Avoid writing full destination paths and URLs into the activity log.
+        # Intentionally omit verbose destination messages to keep local logs minimal.
+        pass
     def warning(self, msg):
         self.events.put(("log", f"[{self.item_id}] UWAGA: {msg}"))
     def error(self, msg):
