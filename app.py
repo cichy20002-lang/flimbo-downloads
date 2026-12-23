@@ -41,7 +41,7 @@ class DownloaderApp:
         root.title(APP_NAME)
         root.geometry("1120x780")
         root.minsize(900, 650)
-        root.configure(bg="#101820")
+        root.configure(bg="#101820")\n        try:\n            icon_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "flimbo.ico"\n            if icon_path.exists(): root.iconbitmap(str(icon_path))\n        except Exception:\n            pass
         self.events = queue.Queue()
         self.stop_event = threading.Event()
         self.running = False
