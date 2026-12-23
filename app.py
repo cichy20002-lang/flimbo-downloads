@@ -217,8 +217,14 @@ class DownloaderApp:
                     title = episode.get("title") or episode.get("subtitle") or f"Odcinek {episode.get('number') or ''}".strip()
                     if url and str(url).startswith(("https://vod.tvp.pl/", "http://vod.tvp.pl/")):
                         clean.append({"url": url, "title": title})
+                season_label = season.get("title") or f"Sezon {index}"
+                # Zachowujemy osobny identyfikator i numer sezonu. Nie używamy
+                # samego tytułu jako klucza, bo TVP może zwrócić powtarzające się nazwy.
                 result.append({
-                    "title": season.get("title") or f"Sezon {index}",
+                    "id": str(season_id),
+                    "number": index,
+                    "title": season_label,
+                    "label": season_label if "sezon" in season_label.lower() else f"Sezon {index} — {season_label}",
                     "episodes": clean,
                 })
             if not any(s["episodes"] for s in result):
@@ -236,13 +242,14 @@ class DownloaderApp:
         frame = self.series_picker_frame
         ttk.Label(frame, text=series_title, font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 8))
         ttk.Label(frame, text="Wybierz sezon:").pack(anchor="w")
-        names = [s["title"] for s in seasons]
+        names = [s.get("label") or s.get("title") or f"Sezon {i+1}" for i, s in enumerate(seasons)]
         season_var = tk.StringVar(value=names[0])
         combo = ttk.Combobox(frame, textvariable=season_var, values=names, state="readonly")
         combo.pack(fill="x", pady=(3, 8))
         ttk.Label(frame, text="Odcinki (możesz zaznaczyć kilka przytrzymując Ctrl lub Shift):").pack(anchor="w")
         list_frame = ttk.Frame(frame); list_frame.pack(fill="both", expand=True, pady=(4, 8))
-        episode_list = tk.Listbox(list_frame, selectmode="extended", font=("Segoe UI", 9), height=14)
+        episode_list = tk.Listbox(list_frame, selectmode="extended", exportselection=False,
+                                  font=("Segoe UI", 9), height=14)
         scroll = ttk.Scrollbar(list_frame, orient="vertical", command=episode_list.yview)
         episode_list.configure(yscrollcommand=scroll.set)
         episode_list.pack(side="left", fill="both", expand=True); scroll.pack(side="right", fill="y")
@@ -251,11 +258,16 @@ class DownloaderApp:
         self.series_picker_combo = combo
         def refresh(*_):
             episode_list.delete(0, "end")
-            season = next((s for s in seasons if s["title"] == season_var.get()), seasons[0])
+            # Używamy indeksu wybranego w comboboxie, nigdy porównania tytułów.
+            # Dzięki temu powtarzające się nazwy sezonów nie kierują do sezonu 1.
+            selected_index = combo.current()
+            if selected_index < 0 or selected_index >= len(seasons):
+                selected_index = 0
+            season = seasons[selected_index]
             for ep in season["episodes"]:
                 episode_list.insert("end", ep["title"])
-            if episode_list.size():
-                episode_list.selection_set(0, "end")
+            # Celowo nie zaznaczamy automatycznie wszystkich odcinków.
+            # Użytkownik sam wybiera odcinki lub używa „Dodaj cały sezon”.
         combo.bind("<<ComboboxSelected>>", refresh)
         refresh()
         buttons = ttk.Frame(frame); buttons.pack(fill="x")
@@ -266,7 +278,11 @@ class DownloaderApp:
     def _queue_series_episodes(self, all_episodes):
         if not self.series_picker_data:
             return
-        season = next((s for s in self.series_picker_data if s["title"] == self.series_picker_combo.get()), self.series_picker_data[0])
+        # Pobieramy dokładnie sezon wskazany po indeksie w comboboxie.
+        season_index = self.series_picker_combo.current()
+        if season_index < 0 or season_index >= len(self.series_picker_data):
+            season_index = 0
+        season = self.series_picker_data[season_index]
         indexes = range(len(season["episodes"])) if all_episodes else self.series_picker_list.curselection()
         chosen = [season["episodes"][i] for i in indexes]
         if not chosen:
@@ -279,8 +295,15 @@ class DownloaderApp:
                 continue
             self.item_counter += 1
             iid = str(self.item_counter)
-            self.items[iid] = {"url": episode["url"], "title": episode["title"], "status": "Oczekuje"}
-            self.table.insert("", "end", iid=iid, values=(episode["title"], "Oczekuje", "—", "—"))
+            season_label = season.get("label") or season.get("title") or f"Sezon {season_index + 1}"
+            self.items[iid] = {
+                "url": episode["url"],
+                "title": episode["title"],
+                "status": "Oczekuje",
+                "single_video": True,
+                "season_label": season_label,
+            }
+            self.table.insert("", "end", iid=iid, values=(f"{season_label} — {episode['title']}", "Oczekuje", "—", "—"))
             existing.add(episode["url"])
             added += 1
         self.status_text.set(f"Dodano {added} odcinków do kolejki.")
@@ -321,7 +344,12 @@ class DownloaderApp:
                 self.events.put(("state", iid, "Analizowanie…", "—", "—"))
                 try:
                     info = self._extract_info(item["url"])
-                    entries = [e for e in (info.get("entries") or []) if e] if info.get("_type") == "playlist" or info.get("entries") is not None else []
+                    # Linki dodane z selektora sezonów TVP są pojedynczymi odcinkami.
+                    # Nie rozwijamy ich ponownie do playlisty całego serialu/sezonu.
+                    entries = [] if item.get("single_video") else (
+                        [e for e in (info.get("entries") or []) if e]
+                        if info.get("_type") == "playlist" or info.get("entries") is not None else []
+                    )
                     if entries:
                         self.events.put(("log", f"Wykryto listę: {info.get('title') or 'TVP VOD'} — {len(entries)} pozycji."))
                         for entry in entries:
@@ -345,8 +373,14 @@ class DownloaderApp:
             if not expanded: return
             self.events.put(("log", f"Do pobrania: {len(expanded)} materiałów. Równoległość: {max_workers}."))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = [pool.submit(self._download_one, parent, url, title, output_dir, quality)
-                           for parent, url, title in expanded]
+                futures = []
+                for parent, url, title in expanded:
+                    item = self.items.get(parent, {})
+                    item_output = output_dir
+                    if item.get("season_label"):
+                        item_output = str(Path(output_dir) / safe_name(item["season_label"]))
+                        Path(item_output).mkdir(parents=True, exist_ok=True)
+                    futures.append(pool.submit(self._download_one, parent, url, title, item_output, quality))
                 for future in as_completed(futures):
                     try: future.result()
                     except Exception as exc: self.events.put(("log", f"Błąd zadania: {exc}"))
